@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import dotenv
 import requests
@@ -33,9 +33,20 @@ DEFAULT_BATCH_SIZE = 1000
 DEFAULT_WORKERS = 10
 VALID_GENDERS = {"male", "female", "other"}
 GENDER_EXTRACTION_ATTEMPTS = 3
-REQUIRED_COLUMNS = {
-    "image_link": {"imagelink", "imageurl", "url"},
-    "meta_postId": {"metapostid", "metapost"},
+COLUMN_ALIASES = {
+    "s3_url": (
+        "s3url",
+        "s3imageurl",
+        "s3imagelink",
+        "s3link",
+        "image_link",
+        "imagelink",
+        "imageurl",
+        "url",
+        "cloudfronturl",
+        "cdnurl",
+    ),
+    "meta_postId": ("metapostid", "metapost"),
 }
 
 app = FastAPI(title="Apparel and Color Analysis API")
@@ -49,7 +60,7 @@ def normalize_header(header: str) -> str:
     return "".join(character.lower() for character in header if character.isalnum())
 
 
-def resolve_column_name(fieldnames: List[str], aliases: set[str], label: str) -> str:
+def resolve_column_name(fieldnames: List[str], aliases: Sequence[str], label: str) -> str:
     normalized = {
         normalize_header(fieldname): fieldname
         for fieldname in fieldnames
@@ -89,12 +100,12 @@ def load_csv_rows(csv_path: Path) -> List[Dict[str, str]]:
 
         image_column = resolve_column_name(
             reader.fieldnames,
-            REQUIRED_COLUMNS["image_link"],
-            "image_link",
+            COLUMN_ALIASES["s3_url"],
+            "s3_url",
         )
         meta_column = resolve_column_name(
             reader.fieldnames,
-            REQUIRED_COLUMNS["meta_postId"],
+            COLUMN_ALIASES["meta_postId"],
             "meta_postId",
         )
 
@@ -102,16 +113,18 @@ def load_csv_rows(csv_path: Path) -> List[Dict[str, str]]:
         for row in reader:
             if not row:
                 continue
-            image_link = (row.get(image_column) or "").strip()
+            source_url = (row.get(image_column) or "").strip()
             meta_post_id = (row.get(meta_column) or "").strip()
-            if not image_link and not meta_post_id:
+            if not source_url and not meta_post_id:
                 continue
-            rows.append(
-                {
-                    "image_link": image_link,
-                    "meta_postId": meta_post_id,
-                }
-            )
+            normalized_row = {
+                key: (value or "").strip()
+                for key, value in row.items()
+                if key
+            }
+            normalized_row["s3_url"] = source_url
+            normalized_row["meta_postId"] = meta_post_id
+            rows.append(normalized_row)
     return rows
 
 
@@ -281,7 +294,7 @@ def process_csv_row(
     skip_existing: bool = False,
 ) -> Dict[str, Any]:
     meta_post_id = row.get("meta_postId") or f"row_{row_index}"
-    image_url = row.get("image_link", "")
+    image_url = row.get("s3_url") or row.get("image_link", "")
     output_path = output_path_for(output_dir, meta_post_id)
 
     if skip_existing and output_path.exists():
@@ -300,7 +313,7 @@ def process_csv_row(
 
     try:
         if not image_url:
-            raise ValueError("Missing image_link for this CSV row.")
+            raise ValueError("Missing s3_url for this CSV row.")
         payload["status"] = "success"
         payload["data"] = analyze_image_url(image_url)
     except Exception as exc:
